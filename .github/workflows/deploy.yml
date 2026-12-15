@@ -133,11 +133,7 @@ jobs:
           # Compute non-secret hash of env file to trigger rolling restart when secrets change
           ENV_HASH="$(sha256sum "$DECRYPTED_ENV" | awk '{print $1}')"
 
-          # 5. Verify namespace exists and apply Kubernetes Secret silently
-          if ! kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then
-            echo "::error::Namespace '$NAMESPACE' does not exist or is not accessible."
-            exit 1
-          fi
+          # 5. Apply Kubernetes Secret silently in the target namespace
           kubectl create secret generic "$SECRET_NAME" \
             --namespace "$NAMESPACE" \
             --from-env-file="$DECRYPTED_ENV" \
