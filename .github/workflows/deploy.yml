@@ -1,0 +1,160 @@
+name: Deploy VyaparSathi AI Service
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Build and Push Image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load deployment config
+        id: config
+        run: |
+          get_cfg() { awk -F': ' -v k="$1" '$1 == k {gsub(/["'\''\r]/, "", $2); print $2}' .deploy/config.yml; }
+          echo "image_repository=$(get_cfg image_repository)" >> "$GITHUB_OUTPUT"
+
+      - name: Set immutable image tag
+        id: meta
+        run: echo "image_tag=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.config.outputs.image_repository }}:${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to k3s
+    needs: build-and-push
+    runs-on: [self-hosted, Linux, X64, org-vyaparsathi]
+    permissions:
+      contents: read
+    env:
+      AGE_KEY_FILE: ${{ vars.AGE_KEY_FILE }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preflight checks, decrypt secrets, and deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          get_cfg() {
+            awk -F': ' -v k="$1" '$1 == k {gsub(/["'\''\r]/, "", $2); print $2}' .deploy/config.yml
+          }
+
+          NAMESPACE="$(get_cfg namespace)"
+          IMAGE_REPO="$(get_cfg image_repository)"
+          SECRET_NAME="$(get_cfg secret_name)"
+          ENCRYPTED_ENV_FILE="$(get_cfg encrypted_env_file)"
+          DEPLOYMENT_NAME="$(get_cfg deployment_name)"
+          IMAGE_TAG="${{ needs.build-and-push.outputs.image_tag }}"
+
+          # 1. Verify required tools
+          if ! command -v age >/dev/null 2>&1; then
+            echo "::error::'age' is not installed on the self-hosted runner. Install it with: sudo apt-get install -y age"
+            exit 1
+          fi
+
+          if ! command -v kubectl >/dev/null 2>&1; then
+            echo "::error::'kubectl' is not installed or not in PATH on the self-hosted runner."
+            exit 1
+          fi
+
+          # 2. Verify age private key path from GitHub repository variable AGE_KEY_FILE
+          if [ -z "${AGE_KEY_FILE:-}" ]; then
+            echo "::error::GitHub repository variable AGE_KEY_FILE is not set. Configure it to point to the age private key on the server (e.g. /home/vivekk/.config/age/keys.txt)."
+            exit 1
+          fi
+
+          if [ ! -f "$AGE_KEY_FILE" ] || [ ! -r "$AGE_KEY_FILE" ]; then
+            echo "::error::Age private key file at '$AGE_KEY_FILE' does not exist or is not readable by the runner user."
+            exit 1
+          fi
+
+          if [ ! -f "$ENCRYPTED_ENV_FILE" ]; then
+            echo "::error::Encrypted environment file '$ENCRYPTED_ENV_FILE' not found."
+            exit 1
+          fi
+
+          # 3. Verify Kubernetes cluster connectivity
+          if ! kubectl cluster-info >/dev/null 2>&1; then
+            echo "::error::Cannot connect to Kubernetes cluster from self-hosted runner."
+            exit 1
+          fi
+
+          # 4. Securely decrypt environment file into restricted temp directory
+          TMP_DIR="$(mktemp -d)"
+          chmod 700 "$TMP_DIR"
+          cleanup() {
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT INT TERM
+
+          DECRYPTED_ENV="$TMP_DIR/app.env"
+          age --decrypt -i "$AGE_KEY_FILE" -o "$DECRYPTED_ENV" "$ENCRYPTED_ENV_FILE"
+          chmod 600 "$DECRYPTED_ENV"
+
+          # Compute non-secret hash of env file to trigger rolling restart when secrets change
+          ENV_HASH="$(sha256sum "$DECRYPTED_ENV" | awk '{print $1}')"
+
+          # 5. Ensure namespace exists and apply Kubernetes Secret silently
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create secret generic "$SECRET_NAME" \
+            --namespace "$NAMESPACE" \
+            --from-env-file="$DECRYPTED_ENV" \
+            --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+          # Remove plaintext env immediately after Secret apply
+          rm -rf "$TMP_DIR"
+
+          # 6. Apply Kubernetes manifests with immutable Git SHA image tag
+          sed "s|${IMAGE_REPO}:latest|${IMAGE_REPO}:${IMAGE_TAG}|g" k8s/deployment.yml | kubectl apply -n "$NAMESPACE" -f -
+          kubectl apply -n "$NAMESPACE" -f k8s/service.yml
+
+          # 7. Annotate pod template with env hash so secret-only updates trigger a rolling restart
+          kubectl patch deployment "$DEPLOYMENT_NAME" \
+            --namespace "$NAMESPACE" \
+            --type=merge \
+            -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"homeship.dev/env-sha256\":\"${ENV_HASH}\"}}}}}"
+
+          # 8. Wait for rollout completion and verify pod status
+          kubectl rollout status "deployment/${DEPLOYMENT_NAME}" \
+            --namespace "$NAMESPACE" \
+            --timeout=180s
+
+          echo "Deployment status in namespace '$NAMESPACE':"
+          kubectl get deployment,pods,svc --namespace "$NAMESPACE"

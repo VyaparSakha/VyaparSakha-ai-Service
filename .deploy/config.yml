@@ -1,0 +1,11 @@
+app_name: vyaparsathi-ai-service
+namespace: vyaparsathi
+container_name: vyaparsathi-ai-service
+container_port: 10000
+image_repository: ghcr.io/vyaparsakha/vyaparsakha-ai-service
+secret_name: vyaparsathi-ai-service-env
+encrypted_env_file: .deploy/app.env.age
+deployment_name: vyaparsathi-ai-service
+service_name: vyaparsathi-ai-service
+service_type: ClusterIP
+service_port: 80

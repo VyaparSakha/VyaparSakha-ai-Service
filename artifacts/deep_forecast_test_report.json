@@ -1,8 +1,8 @@
 {
   "metrics": {
     "num_series": 120,
-    "latency_total_ms": 213.53,
-    "latency_per_sku_ms": 1.779,
+    "latency_total_ms": 208.96,
+    "latency_per_sku_ms": 1.741,
     "overall_wape_percent": 44.7,
     "overall_smape_percent": 57.74,
     "trend_direction_accuracy_percent": 55.83,

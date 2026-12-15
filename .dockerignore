@@ -1,0 +1,41 @@
+# Secrets and local environment files
+.env
+.env.*
+*.key
+*.age-key
+keys.txt
+
+# Git & CI/CD
+.git
+.gitignore
+.github
+.deploy
+k8s
+
+# Python environments & caches
+venv
+.venv
+env
+ENV
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.pyright
+.coverage
+htmlcov
+
+# Tests, docs, IDE, and local artifacts
+tests
+test_*.py
+scripts
+catboost_info
+*.md
+*.log
+*.tmp
+*.temp
+.vscode
+.idea
+.DS_Store
+Thumbs.db

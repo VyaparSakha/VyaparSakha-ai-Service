@@ -66,3 +66,11 @@ pytest_cache/
 .env.development.local
 .env.test.local
 .env.production.local
+
+# Deployment secrets & keys (allow encrypted .deploy/app.env.age only)
+*.key
+*.age-key
+keys.txt
+.deploy/*
+!.deploy/config.yml
+!.deploy/app.env.age

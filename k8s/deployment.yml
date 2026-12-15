@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vyaparsathi-ai-service
+  namespace: vyaparsathi
+  labels:
+    app: vyaparsathi-ai-service
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: vyaparsathi-ai-service
+  template:
+    metadata:
+      labels:
+        app: vyaparsathi-ai-service
+    spec:
+      containers:
+        - name: vyaparsathi-ai-service
+          image: ghcr.io/vyaparsakha/vyaparsakha-ai-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 10000
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: vyaparsathi-ai-service-env
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 150m
+              memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 1536Mi
