@@ -111,11 +111,12 @@ jobs:
             exit 1
           fi
 
-          # 3. Verify Kubernetes cluster connectivity
-          if ! kubectl cluster-info >/dev/null 2>&1; then
-            echo "::error::Cannot connect to Kubernetes cluster from self-hosted runner."
+          # 3. Verify Kubernetes cluster connectivity and namespace access
+          if ! kubectl get --raw=/version >/dev/null 2>&1; then
+            echo "::error::Cannot reach Kubernetes API server from self-hosted runner."
             exit 1
           fi
+          kubectl get deployments --namespace "$NAMESPACE" >/dev/null
 
           # 4. Securely decrypt environment file into restricted temp directory
           TMP_DIR="$(mktemp -d)"
@@ -132,8 +133,11 @@ jobs:
           # Compute non-secret hash of env file to trigger rolling restart when secrets change
           ENV_HASH="$(sha256sum "$DECRYPTED_ENV" | awk '{print $1}')"
 
-          # 5. Ensure namespace exists and apply Kubernetes Secret silently
-          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          # 5. Verify namespace exists and apply Kubernetes Secret silently
+          if ! kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then
+            echo "::error::Namespace '$NAMESPACE' does not exist or is not accessible."
+            exit 1
+          fi
           kubectl create secret generic "$SECRET_NAME" \
             --namespace "$NAMESPACE" \
             --from-env-file="$DECRYPTED_ENV" \
