@@ -61,6 +61,7 @@ jobs:
       contents: read
     env:
       AGE_KEY_FILE: ${{ vars.AGE_KEY_FILE }}
+      KUBECONFIG: /home/vivekk/.kube/config
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
