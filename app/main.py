@@ -27,6 +27,16 @@ from app.agent.checkpointer import (
     get_checkpointer,
     close_checkpointer,
 )
+from app.observability.metrics import (
+    HTTP_REQUESTS_IN_PROGRESS,
+    record_app_error,
+    record_http_request,
+)
+from app.observability.telemetry import (
+    classify_error,
+    init_telemetry,
+    shutdown_telemetry,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +234,9 @@ async def lifespan(application: FastAPI):
         # Close LangGraph checkpointer MongoDB client.
         await close_checkpointer()
 
+        # Flush and shut down OpenTelemetry tracer provider.
+        shutdown_telemetry()
+
         logger.info(
             "application_shutdown_complete"
         )
@@ -312,8 +325,25 @@ def create_app() -> FastAPI:
         }
 
     # -----------------------------------------------------------------------
-    # Pure ASGI HTTP Logging Middleware (compatible with SSE streaming)
+    # Pure ASGI HTTP Logging & Metrics Middleware (compatible with SSE)
     # -----------------------------------------------------------------------
+    from starlette.routing import Match
+
+    def _resolve_route_template(scope) -> str:
+        route_obj = scope.get("route")
+        if route_obj is not None and getattr(route_obj, "path", None):
+            return route_obj.path
+        app_obj = scope.get("app")
+        if app_obj is not None and hasattr(app_obj, "router"):
+            for r in app_obj.router.routes:
+                try:
+                    match, _ = r.matches(scope)
+                    if match == Match.FULL and getattr(r, "path", None):
+                        return r.path
+                except Exception:
+                    continue
+        return "unmatched"
+
     class ASGILoggingMiddleware:
         def __init__(self, app):
             self.app = app
@@ -329,10 +359,15 @@ def create_app() -> FastAPI:
             if path.startswith("/mcp"):
                 return await self.app(scope, receive, send)
 
-            start_time = time.time()
-            logger = structlog.get_logger("vyaparsathi.ai.http")
-            logger.info("http_request_start", method=method, path=path)
+            route_template = _resolve_route_template(scope)
+            is_noise_path = path in {"/health", "/", "/metrics"}
 
+            start_time = time.perf_counter()
+            logger = structlog.get_logger("vyaparsathi.ai.http")
+            if not is_noise_path:
+                logger.info("http_request_start", method=method, route=route_template)
+
+            HTTP_REQUESTS_IN_PROGRESS.labels(method=method, route=route_template).inc()
             status_code = [200]
 
             async def send_wrapper(message):
@@ -342,18 +377,31 @@ def create_app() -> FastAPI:
 
             try:
                 await self.app(scope, receive, send_wrapper)
-                duration_ms = round((time.time() - start_time) * 1000, 2)
-                logger.info(
-                    "http_request_complete",
+                duration_s = time.perf_counter() - start_time
+                route_after = getattr(scope.get("route"), "path", None) or route_template
+                record_http_request(method, route_after, status_code[0], duration_s)
+                if not is_noise_path:
+                    logger.info(
+                        "http_request_complete",
+                        method=method,
+                        route=route_after,
+                        status_code=status_code[0],
+                        duration_ms=round(duration_s * 1000, 2),
+                    )
+            except Exception as exc:
+                duration_s = time.perf_counter() - start_time
+                route_after = getattr(scope.get("route"), "path", None) or route_template
+                record_http_request(method, route_after, 500, duration_s)
+                record_app_error("http", classify_error(exc))
+                logger.exception(
+                    "http_request_failed",
                     method=method,
-                    path=path,
-                    status_code=status_code[0],
-                    duration_ms=duration_ms,
+                    route=route_after,
+                    duration_ms=round(duration_s * 1000, 2),
                 )
-            except Exception:
-                duration_ms = round((time.time() - start_time) * 1000, 2)
-                logger.exception("http_request_failed", method=method, path=path, duration_ms=duration_ms)
                 raise
+            finally:
+                HTTP_REQUESTS_IN_PROGRESS.labels(method=method, route=route_template).dec()
 
     application.add_middleware(ASGILoggingMiddleware)
 
@@ -374,6 +422,9 @@ def create_app() -> FastAPI:
             content=generate_latest(),
             media_type=CONTENT_TYPE_LATEST,
         )
+
+    # Initialize OpenTelemetry tracing & auto-instrumentation (optional via env)
+    init_telemetry(application)
 
     return application
 

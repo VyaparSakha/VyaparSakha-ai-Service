@@ -1,7 +1,11 @@
 from datetime import datetime, timedelta
+import time
 from bson import ObjectId
 from bson.errors import InvalidId
+from opentelemetry.trace import Status, StatusCode
 from app.config.database import get_database
+from app.observability.metrics import record_business_op
+from app.observability.telemetry import classify_error, get_tracer
 from app.schemas.forecast import ForecastRequest, ForecastSeriesInput, DailyValue
 from app.services.forecast_service import generate_forecast_response
 from app.schemas.analytics import InsightResult
@@ -31,33 +35,62 @@ async def _resolve_store_id(db, store_id: str) -> ObjectId | None:
 
 
 async def get_store_products(store_id: str):
-    db = get_database()
-    store_oid = await _resolve_store_id(db, store_id)
-    if not store_oid:
-        return []
-    cursor = db["products"].find({"store": store_oid, "isActive": True})
-    products = await cursor.to_list(length=1000)
-    for p in products:
-        p["_id"] = str(p["_id"])
-        p["store"] = str(p.get("store"))
-    return products
+    t0 = time.perf_counter()
+    tracer = get_tracer("vyaparsathi.ai.business")
+    with tracer.start_as_current_span("business.inventory_products_fetch") as span:
+        span.set_attribute("operation.type", "inventory_products_fetch")
+        try:
+            db = get_database()
+            store_oid = await _resolve_store_id(db, store_id)
+            if not store_oid:
+                record_business_op("inventory_products_fetch", "ok", time.perf_counter() - t0)
+                return []
+            cursor = db["products"].find({"store": store_oid, "isActive": True})
+            products = await cursor.to_list(length=1000)
+            for p in products:
+                p["_id"] = str(p["_id"])
+                p["store"] = str(p.get("store"))
+            span.set_attribute("inventory.product_count", len(products))
+            record_business_op("inventory_products_fetch", "ok", time.perf_counter() - t0)
+            return products
+        except Exception as exc:
+            err_type = classify_error(exc)
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, err_type))
+            record_business_op("inventory_products_fetch", "error", time.perf_counter() - t0)
+            raise
 
 
 async def get_store_sales(store_id: str, days: int = 30):
-    db = get_database()
-    store_oid = await _resolve_store_id(db, store_id)
-    if not store_oid:
-        return []
-    cutoff_date = datetime.utcnow() - timedelta(days=days)
-    cursor = db["sales"].find({
-        "store": store_oid,
-        "completedAt": {"$gte": cutoff_date}
-    })
-    sales = await cursor.to_list(length=5000)
-    for s in sales:
-        s["_id"] = str(s["_id"])
-        s["store"] = str(s.get("store"))
-    return sales
+    t0 = time.perf_counter()
+    tracer = get_tracer("vyaparsathi.ai.business")
+    with tracer.start_as_current_span("business.sales_history_fetch") as span:
+        span.set_attribute("operation.type", "sales_history_fetch")
+        span.set_attribute("sales.days_window", days)
+        try:
+            db = get_database()
+            store_oid = await _resolve_store_id(db, store_id)
+            if not store_oid:
+                record_business_op("sales_history_fetch", "ok", time.perf_counter() - t0)
+                return []
+            cutoff_date = datetime.utcnow() - timedelta(days=days)
+            cursor = db["sales"].find({
+                "store": store_oid,
+                "completedAt": {"$gte": cutoff_date}
+            })
+            sales = await cursor.to_list(length=5000)
+            for s in sales:
+                s["_id"] = str(s["_id"])
+                s["store"] = str(s.get("store"))
+            span.set_attribute("sales.record_count", len(sales))
+            record_business_op("sales_history_fetch", "ok", time.perf_counter() - t0)
+            return sales
+        except Exception as exc:
+            err_type = classify_error(exc)
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, err_type))
+            record_business_op("sales_history_fetch", "error", time.perf_counter() - t0)
+            raise
 
 def aggregate_sales_to_series(products, sales, days=30):
     date_keys = [(datetime.utcnow() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days-1, -1, -1)]

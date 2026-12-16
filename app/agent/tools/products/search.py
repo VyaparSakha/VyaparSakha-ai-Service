@@ -2,7 +2,11 @@ from typing import List, Optional, Any
 from pydantic import BaseModel, Field, model_validator
 from langchain_core.tools import tool
 from datetime import datetime
+import time
+from opentelemetry.trace import Status, StatusCode
 from app.agent.service import search_products as fetch_search_products
+from app.observability.metrics import record_business_op
+from app.observability.telemetry import classify_error, get_tracer
 
 class ProductSearchInput(BaseModel):
     query: str = Field(default="", description="Search query string or product name.")
@@ -34,8 +38,21 @@ async def search_products(query: str = "", store_id: Optional[str] = None) -> Pr
     """
     Search for products in the store by name or query.
     """
-    items = await fetch_search_products(store_id or "", query)
-    return ProductSearchOutput(
-        results=[ProductSearchResult(**i) for i in items],
-        fetched_at=datetime.utcnow().isoformat()
-    )
+    t0 = time.perf_counter()
+    tracer = get_tracer("vyaparsathi.ai.business")
+    with tracer.start_as_current_span("business.product_lookup") as span:
+        span.set_attribute("operation.type", "product_lookup")
+        try:
+            items = await fetch_search_products(store_id or "", query)
+            span.set_attribute("product.result_count", len(items))
+            record_business_op("product_lookup", "ok", time.perf_counter() - t0)
+            return ProductSearchOutput(
+                results=[ProductSearchResult(**i) for i in items],
+                fetched_at=datetime.utcnow().isoformat()
+            )
+        except Exception as exc:
+            err_type = classify_error(exc)
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, err_type))
+            record_business_op("product_lookup", "error", time.perf_counter() - t0)
+            raise

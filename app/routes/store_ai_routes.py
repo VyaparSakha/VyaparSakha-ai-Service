@@ -24,6 +24,9 @@ from pydantic import BaseModel, Field
 from typing import Any, Optional
 
 from langgraph.errors import GraphInterrupt
+from opentelemetry.trace import Status, StatusCode
+from app.observability.metrics import record_app_error, record_business_op
+from app.observability.telemetry import classify_error, get_tracer
 from app.services.usage_collector import (
     UsageCollector,
     BillingUsageCallback,
@@ -222,314 +225,327 @@ async def _stream_graph_events_raw(
     in_critic_retry: bool = False
     pending_text_parts: list[str] = []
 
-    try:
-        LOGGER.info(
-            "graph_stream_start",
-            input_type=type(graph_input).__name__,
-        )
-        async for event in graph.astream_events(
-            graph_input, config=config, version="v2"
-        ):
-            kind = event["event"]
-            name = event["name"]
-            data = event.get("data", {}) or {}
-
-            LOGGER.debug(
-                "graph_event_received",
-                kind=kind,
-                name=name,
+    t0 = time.perf_counter()
+    tracer = get_tracer("vyaparsathi.ai.business")
+    with tracer.start_as_current_span("business.copilot_stream") as copilot_span:
+        copilot_span.set_attribute("operation.type", "copilot_stream")
+        try:
+            LOGGER.info(
+                "graph_stream_start",
+                input_type=type(graph_input).__name__,
             )
+            async for event in graph.astream_events(
+                graph_input, config=config, version="v2"
+            ):
+                kind = event["event"]
+                name = event["name"]
+                data = event.get("data", {}) or {}
 
-            # --- Model usage tracking (deduplicated by run_id) ---
-            if kind == "on_chat_model_end":
-                if usage_collector is not None:
-                    try:
-                        run_id = event.get("run_id")
-                        output = data.get("output")
-                        metadata = event.get("metadata", {}) or {}
-                        usage_collector.add_model_usage(
-                            run_id=str(run_id) if run_id else None,
-                            output=output,
-                            metadata=metadata,
-                        )
-                        # Incremental stage deduction & balance exhaustion check
-                        node_name = metadata.get("langgraph_node") or name or "model_turn"
-                        stage_res = await usage_collector.deduct_stage_usage_with_express(stage_name=node_name)
-                        if stage_res and stage_res.get("isExhausted"):
-                            LOGGER.warning(
-                                "stream_credit_exhausted_halting_orchestration",
-                                execution_id=usage_collector.execution_id,
-                                node=node_name,
+                LOGGER.debug(
+                    "graph_event_received",
+                    kind=kind,
+                    name=name,
+                )
+
+                # --- Model usage tracking (deduplicated by run_id) ---
+                if kind == "on_chat_model_end":
+                    if usage_collector is not None:
+                        try:
+                            run_id = event.get("run_id")
+                            output = data.get("output")
+                            metadata = event.get("metadata", {}) or {}
+                            usage_collector.add_model_usage(
+                                run_id=str(run_id) if run_id else None,
+                                output=output,
+                                metadata=metadata,
                             )
-                            limit_msg = (
-                                "\n\n⚠️ **AI Credit Limit Reached**: Your AI credits have been exhausted. "
-                                "Further processing was stopped to prevent extra charges. "
-                                "Please recharge your wallet in Settings to continue."
-                            )
-                            yield "token", {"text": limit_msg}
-                            yield "error", {"code": "CREDIT_LIMIT_REACHED", "message": "AI credit limit reached."}
-                            result["error"] = "CREDIT_LIMIT_REACHED"
-                            assistant_text_parts.append(limit_msg)
-                            break
-                    except Exception as u_err:
-                        LOGGER.warning("model_usage_capture_failed", error=str(u_err))
+                            # Incremental stage deduction & balance exhaustion check
+                            node_name = metadata.get("langgraph_node") or name or "model_turn"
+                            stage_res = await usage_collector.deduct_stage_usage_with_express(stage_name=node_name)
+                            if stage_res and stage_res.get("isExhausted"):
+                                LOGGER.warning(
+                                    "stream_credit_exhausted_halting_orchestration",
+                                    execution_id=usage_collector.execution_id,
+                                    node=node_name,
+                                )
+                                limit_msg = (
+                                    "\n\n⚠️ **AI Credit Limit Reached**: Your AI credits have been exhausted. "
+                                    "Further processing was stopped to prevent extra charges. "
+                                    "Please recharge your wallet in Settings to continue."
+                                )
+                                yield "token", {"text": limit_msg}
+                                yield "error", {"code": "CREDIT_LIMIT_REACHED", "message": "AI credit limit reached."}
+                                result["error"] = "CREDIT_LIMIT_REACHED"
+                                assistant_text_parts.append(limit_msg)
+                                break
+                        except Exception as u_err:
+                            LOGGER.warning("model_usage_capture_failed", error=str(u_err))
 
-            # --- Interrupt detection ---
-            chunk = data.get("chunk")
-            if isinstance(chunk, dict) and "__interrupt__" in chunk:
-                for intr in chunk["__interrupt__"]:
-                    interrupt_payloads.append(intr)
-                continue
-
-            # --- Track tool usage ---
-            if kind == "on_tool_end":
-                tools_used_set.add(name)
-
-            # --- Critic-reflection cycle tracking ---
-            if kind == "on_chain_start" and name == "reflection":
-                in_critic_retry = True
-                pending_text_parts = []
-                yield "token", {"text": "\n_[Improving answer...]_\n"}
-                continue
-
-            if kind == "on_chain_start" and name == "think" and in_critic_retry:
-                pending_text_parts = []
-                continue
-
-            if kind == "on_chain_end" and name == "critic":
-                output = data.get("output", {}) or {}
-                critic_status = output.get("goal_status", "")
-                if critic_status in ("complete", "review") and in_critic_retry:
-                    if pending_text_parts:
-                        flushed = "".join(_flatten_text(p) for p in pending_text_parts)
-                        yield "token", {"text": flushed}
-                        assistant_text_parts.extend(pending_text_parts)
-                        pending_text_parts = []
-                    if critic_status == "complete":
-                        in_critic_retry = False
-                continue
-
-            # --- Stream LLM tokens ---
-            if kind == "on_chat_model_stream":
-                tags = event.get("tags", [])
-                metadata = event.get("metadata", {}) or {}
-                node_name = metadata.get("langgraph_node")
-
-                if "hide_stream" in tags or (node_name and node_name not in {"think", "respond"}):
+                # --- Interrupt detection ---
+                chunk = data.get("chunk")
+                if isinstance(chunk, dict) and "__interrupt__" in chunk:
+                    for intr in chunk["__interrupt__"]:
+                        interrupt_payloads.append(intr)
                     continue
 
-                msg_chunk = event["data"]["chunk"]
-                if msg_chunk.content:
-                    text = _flatten_text(msg_chunk.content)
-                    if in_critic_retry:
-                        pending_text_parts.append(text)
-                    else:
-                        assistant_text_parts.append(text)
-                        yield "token", {"text": text}
+                # --- Track tool usage ---
+                if kind == "on_tool_end":
+                    tools_used_set.add(name)
 
-            # --- Tool call events ---
-            elif kind == "on_tool_start":
-                tool_input = data.get("input", {}) or {}
-                tool_payload = {
-                    "id": f"tool-{name}-{len(tools_used_set)}",
-                    "name": name,
-                    "args": tool_input,
-                    "status": "running",
-                }
-                yield "tool_call", tool_payload
+                # --- Critic-reflection cycle tracking ---
+                if kind == "on_chain_start" and name == "reflection":
+                    in_critic_retry = True
+                    pending_text_parts = []
+                    yield "token", {"text": "\n_[Improving answer...]_\n"}
+                    continue
 
-            elif kind == "on_tool_end":
-                tool_output = data.get("output", {})
-                raw_val = getattr(tool_output, "artifact", None) or getattr(tool_output, "content", tool_output)
-                if hasattr(raw_val, "model_dump"):
-                    tool_result = raw_val.model_dump()
-                elif hasattr(raw_val, "dict") and callable(raw_val.dict):
-                    tool_result = raw_val.dict()
-                else:
-                    tool_result = raw_val
-                tool_payload = {
-                    "id": f"tool-{name}-{len(tools_used_set)}",
-                    "name": name,
-                    "result": tool_result,
-                    "status": "completed",
-                }
-                yield "tool_call", tool_payload
+                if kind == "on_chain_start" and name == "think" and in_critic_retry:
+                    pending_text_parts = []
+                    continue
 
-                try:
-                    from app.agent.tools.visual_builders import build_visual_from_tool
-                    visual_spec = build_visual_from_tool(name, tool_result) or build_visual_from_tool(name, tool_output)
-                    if visual_spec:
-                        visuals_collected.append(visual_spec)
-                        yield "visual", visual_spec
-                except Exception as viz_err:
-                    LOGGER.warning("visual_spec_build_failed", tool=name, error=str(viz_err))
+                if kind == "on_chain_end" and name == "critic":
+                    output = data.get("output", {}) or {}
+                    critic_status = output.get("goal_status", "")
+                    if critic_status in ("complete", "review") and in_critic_retry:
+                        if pending_text_parts:
+                            flushed = "".join(_flatten_text(p) for p in pending_text_parts)
+                            yield "token", {"text": flushed}
+                            assistant_text_parts.extend(pending_text_parts)
+                            pending_text_parts = []
+                        if critic_status == "complete":
+                            in_critic_retry = False
+                    continue
 
-                if name in MUTATION_TOOL_MAP:
-                    mutation_meta = MUTATION_TOOL_MAP[name]
-                    yield "refresh", {"section": mutation_meta["section"]}
-                    if mutation_meta.get("route"):
-                        yield "navigate", {"route": mutation_meta["route"]}
+                # --- Stream LLM tokens ---
+                if kind == "on_chat_model_stream":
+                    tags = event.get("tags", [])
+                    metadata = event.get("metadata", {}) or {}
+                    node_name = metadata.get("langgraph_node")
 
-                if name == "tool_navigate_page":
-                    tool_input = data.get("input", {})
-                    page = tool_input.get("page")
-                    if page:
-                        yield "navigate", {"page": page}
+                    if "hide_stream" in tags or (node_name and node_name not in {"think", "respond"}):
+                        continue
 
-                if name == "tool_add_billing_item":
-                    tool_result = data.get("output", {})
-                    tool_input = data.get("input", {})
-                    if isinstance(tool_result, dict) and tool_result.get("success"):
-                        yield "billing_add", {
-                            "barcode": tool_result.get("barcode"),
-                            "quantity": tool_input.get("quantity", 1),
-                        }
-
-                if name == "tool_generate_bill":
-                    tool_input = data.get("input", {})
-                    yield "billing_generate", {
-                        "paymentMethod": tool_input.get("payment_method", "cash"),
-                    }
-
-            # --- Memory query notifications ---
-            elif kind == "on_chain_start" and name == "memory_query":
-                yield "token", {"text": "\n_[Loading long-term memory...]_\n"}
-
-            elif kind == "on_chain_end" and name == "memory_query":
-                yield "token", {"text": "\n_[Memory loaded.]_\n"}
-
-            # --- Planning node notifications ---
-            elif kind == "on_chain_start" and name == "planner":
-                yield "token", {"text": "\n_[Formulating execution plan...]_\n"}
-
-            elif kind == "on_chain_end" and name == "planner":
-                plan_output = data.get("output", {})
-                if isinstance(plan_output, dict) and "plan" in plan_output:
-                    plan_data = plan_output["plan"]
-                    if isinstance(plan_data, dict):
-                        goal_text = plan_data.get("goal", "")
-                        steps_list = plan_data.get("steps", [])
-
-                        steps_dict = {}
-                        if isinstance(steps_list, list):
-                            for idx, step_item in enumerate(steps_list):
-                                clean_step = str(step_item).lstrip("0123456789. ")
-                                steps_dict[f"Step {idx + 1}"] = clean_step
-                        elif isinstance(steps_list, dict):
-                            steps_dict = steps_list
+                    msg_chunk = event["data"]["chunk"]
+                    if msg_chunk.content:
+                        text = _flatten_text(msg_chunk.content)
+                        if in_critic_retry:
+                            pending_text_parts.append(text)
                         else:
-                            steps_dict = {"Plan": str(steps_list)}
+                            assistant_text_parts.append(text)
+                            yield "token", {"text": text}
 
-                        plan_tool_payload = {
-                            "id": "tool-planner-plan",
-                            "name": "Goal & Strategy Plan",
-                            "args": {"Goal": goal_text} if goal_text else {},
-                            "result": steps_dict,
-                            "status": "completed",
-                        }
-                        tools_used_set.add("planner")
-                        yield "tool_call", plan_tool_payload
-                        yield "token", {"text": "\n_[Plan ready.]_\n"}
+                # --- Tool call events ---
+                elif kind == "on_tool_start":
+                    tool_input = data.get("input", {}) or {}
+                    tool_payload = {
+                        "id": f"tool-{name}-{len(tools_used_set)}",
+                        "name": name,
+                        "args": tool_input,
+                        "status": "running",
+                    }
+                    yield "tool_call", tool_payload
 
-            # --- Subgraph events ---
-            elif kind == "on_chain_start" and name in {"morning_briefing", "deep_inventory", "smart_restock", "web_research", "document_generation"}:
-                yield "subgraph_start", {"name": name}
+                elif kind == "on_tool_end":
+                    tool_output = data.get("output", {})
+                    raw_val = getattr(tool_output, "artifact", None) or getattr(tool_output, "content", tool_output)
+                    if hasattr(raw_val, "model_dump"):
+                        tool_result = raw_val.model_dump()
+                    elif hasattr(raw_val, "dict") and callable(raw_val.dict):
+                        tool_result = raw_val.dict()
+                    else:
+                        tool_result = raw_val
+                    tool_payload = {
+                        "id": f"tool-{name}-{len(tools_used_set)}",
+                        "name": name,
+                        "result": tool_result,
+                        "status": "completed",
+                    }
+                    yield "tool_call", tool_payload
 
-            elif kind == "on_chain_start" and name in {
-                "fetch_kpis", "fetch_alerts", "synthesize",
-                "fetch_overview", "fetch_risks", "fetch_restock",
-                "fetch_priorities", "fetch_supplier_context", "build_order",
-                "plan_research", "search_web", "select_sources", "fetch_sources",
-                "evaluate_evidence", "refine_query",
-                "prepare_document", "build_document_spec", "generate_document",
-                "validate_document", "repair_document", "upload_file", "create_result"
-            }:
-                yield "subgraph_step", {"name": name}
-
-            elif kind == "on_chain_end" and name in {"morning_briefing", "deep_inventory", "smart_restock", "web_research", "document_generation"}:
-                yield "subgraph_end", {"name": name}
-                if name == "document_generation":
                     try:
-                        chain_out = data.get("output", {})
                         from app.agent.tools.visual_builders import build_visual_from_tool
-                        visual_spec = build_visual_from_tool("invoke_document_generation", chain_out)
-                        if visual_spec and not any(v.get("type") == "document_preview" and v.get("filename") == visual_spec.get("filename") for v in visuals_collected):
+                        visual_spec = build_visual_from_tool(name, tool_result) or build_visual_from_tool(name, tool_output)
+                        if visual_spec:
                             visuals_collected.append(visual_spec)
                             yield "visual", visual_spec
-                            tool_payload = {
-                                "id": f"tool-invoke_document_generation-{len(tools_used_set)}",
-                                "name": "invoke_document_generation",
-                                "result": chain_out,
-                                "status": "completed",
-                            }
-                            yield "tool_call", tool_payload
                     except Exception as viz_err:
-                        LOGGER.warning("doc_gen_visual_spec_failed", error=str(viz_err))
+                        LOGGER.warning("visual_spec_build_failed", tool=name, error=str(viz_err))
 
-            elif kind == "on_chain_end" and name == "subgraph_router":
-                try:
-                    router_output = data.get("output", {})
-                    sub_res = router_output.get("subgraph_result", {})
-                    if sub_res.get("subgraph_name") == "document_generation":
-                        doc_output = sub_res.get("output", {})
-                        from app.agent.tools.visual_builders import build_visual_from_tool
-                        visual_spec = build_visual_from_tool("invoke_document_generation", doc_output)
-                        if visual_spec and not any(v.get("type") == "document_preview" and v.get("filename") == visual_spec.get("filename") for v in visuals_collected):
-                            visuals_collected.append(visual_spec)
-                            yield "visual", visual_spec
-                            tool_payload = {
-                                "id": f"tool-invoke_document_generation-{len(tools_used_set)}",
-                                "name": "invoke_document_generation",
-                                "result": doc_output,
+                    if name in MUTATION_TOOL_MAP:
+                        mutation_meta = MUTATION_TOOL_MAP[name]
+                        yield "refresh", {"section": mutation_meta["section"]}
+                        if mutation_meta.get("route"):
+                            yield "navigate", {"route": mutation_meta["route"]}
+
+                    if name == "tool_navigate_page":
+                        tool_input = data.get("input", {})
+                        page = tool_input.get("page")
+                        if page:
+                            yield "navigate", {"page": page}
+
+                    if name == "tool_add_billing_item":
+                        tool_result = data.get("output", {})
+                        tool_input = data.get("input", {})
+                        if isinstance(tool_result, dict) and tool_result.get("success"):
+                            yield "billing_add", {
+                                "barcode": tool_result.get("barcode"),
+                                "quantity": tool_input.get("quantity", 1),
+                            }
+
+                    if name == "tool_generate_bill":
+                        tool_input = data.get("input", {})
+                        yield "billing_generate", {
+                            "paymentMethod": tool_input.get("payment_method", "cash"),
+                        }
+
+                # --- Memory query notifications ---
+                elif kind == "on_chain_start" and name == "memory_query":
+                    yield "token", {"text": "\n_[Loading long-term memory...]_\n"}
+
+                elif kind == "on_chain_end" and name == "memory_query":
+                    yield "token", {"text": "\n_[Memory loaded.]_\n"}
+
+                # --- Planning node notifications ---
+                elif kind == "on_chain_start" and name == "planner":
+                    yield "token", {"text": "\n_[Formulating execution plan...]_\n"}
+
+                elif kind == "on_chain_end" and name == "planner":
+                    plan_output = data.get("output", {})
+                    if isinstance(plan_output, dict) and "plan" in plan_output:
+                        plan_data = plan_output["plan"]
+                        if isinstance(plan_data, dict):
+                            goal_text = plan_data.get("goal", "")
+                            steps_list = plan_data.get("steps", [])
+
+                            steps_dict = {}
+                            if isinstance(steps_list, list):
+                                for idx, step_item in enumerate(steps_list):
+                                    clean_step = str(step_item).lstrip("0123456789. ")
+                                    steps_dict[f"Step {idx + 1}"] = clean_step
+                            elif isinstance(steps_list, dict):
+                                steps_dict = steps_list
+                            else:
+                                steps_dict = {"Plan": str(steps_list)}
+
+                            plan_tool_payload = {
+                                "id": "tool-planner-plan",
+                                "name": "Goal & Strategy Plan",
+                                "args": {"Goal": goal_text} if goal_text else {},
+                                "result": steps_dict,
                                 "status": "completed",
                             }
-                            yield "tool_call", tool_payload
-                except Exception as r_err:
-                    LOGGER.warning("subgraph_router_stream_visual_failed", error=str(r_err))
+                            tools_used_set.add("planner")
+                            yield "tool_call", plan_tool_payload
+                            yield "token", {"text": "\n_[Plan ready.]_\n"}
 
-        if pending_text_parts:
-            flushed = "".join(_flatten_text(p) for p in pending_text_parts)
-            yield "token", {"text": flushed}
-            assistant_text_parts.extend(pending_text_parts)
-            pending_text_parts = []
+                # --- Subgraph events ---
+                elif kind == "on_chain_start" and name in {"morning_briefing", "deep_inventory", "smart_restock", "web_research", "document_generation"}:
+                    yield "subgraph_start", {"name": name}
 
-        result["full_response"] = "".join(
-            _flatten_text(p) for p in assistant_text_parts
-        )
-        result["interrupt_payloads"] = interrupt_payloads
-        result["visuals"] = visuals_collected
+                elif kind == "on_chain_start" and name in {
+                    "fetch_kpis", "fetch_alerts", "synthesize",
+                    "fetch_overview", "fetch_risks", "fetch_restock",
+                    "fetch_priorities", "fetch_supplier_context", "build_order",
+                    "plan_research", "search_web", "select_sources", "fetch_sources",
+                    "evaluate_evidence", "refine_query",
+                    "prepare_document", "build_document_spec", "generate_document",
+                    "validate_document", "repair_document", "upload_file", "create_result"
+                }:
+                    yield "subgraph_step", {"name": name}
 
-        LOGGER.info(
-            "graph_stream_completed",
-            full_response_len=len(result["full_response"]),
-            interrupt_count=len(interrupt_payloads),
-        )
+                elif kind == "on_chain_end" and name in {"morning_briefing", "deep_inventory", "smart_restock", "web_research", "document_generation"}:
+                    yield "subgraph_end", {"name": name}
+                    if name == "document_generation":
+                        try:
+                            chain_out = data.get("output", {})
+                            from app.agent.tools.visual_builders import build_visual_from_tool
+                            visual_spec = build_visual_from_tool("invoke_document_generation", chain_out)
+                            if visual_spec and not any(v.get("type") == "document_preview" and v.get("filename") == visual_spec.get("filename") for v in visuals_collected):
+                                visuals_collected.append(visual_spec)
+                                yield "visual", visual_spec
+                                tool_payload = {
+                                    "id": f"tool-invoke_document_generation-{len(tools_used_set)}",
+                                    "name": "invoke_document_generation",
+                                    "result": chain_out,
+                                    "status": "completed",
+                                }
+                                yield "tool_call", tool_payload
+                        except Exception as viz_err:
+                            LOGGER.warning("doc_gen_visual_spec_failed", error=str(viz_err))
 
-    except GraphInterrupt as exc:
-        LOGGER.warning(
-            "graph_stream_interrupted",
-            exc_info=True,
-        )
-        interrupts = exc.args[0] if exc.args else []
-        for intr in interrupts:
-            interrupt_payloads.append(intr)
-        result["interrupt_payloads"] = interrupt_payloads
-        result["visuals"] = visuals_collected
-        result["full_response"] = "".join(
-            _flatten_text(p) for p in assistant_text_parts
-        )
-    except (Exception, asyncio.CancelledError) as exc:
-        LOGGER.error(
-            "graph_stream_error",
-            error=str(exc),
-            exc_info=True,
-        )
-        result["error"] = str(exc)
-        result["interrupt_payloads"] = []
-        result["full_response"] = "".join(
-            _flatten_text(p) for p in assistant_text_parts
-        )
-        yield "error", {"message": str(exc)}
+                elif kind == "on_chain_end" and name == "subgraph_router":
+                    try:
+                        router_output = data.get("output", {})
+                        sub_res = router_output.get("subgraph_result", {})
+                        if sub_res.get("subgraph_name") == "document_generation":
+                            doc_output = sub_res.get("output", {})
+                            from app.agent.tools.visual_builders import build_visual_from_tool
+                            visual_spec = build_visual_from_tool("invoke_document_generation", doc_output)
+                            if visual_spec and not any(v.get("type") == "document_preview" and v.get("filename") == visual_spec.get("filename") for v in visuals_collected):
+                                visuals_collected.append(visual_spec)
+                                yield "visual", visual_spec
+                                tool_payload = {
+                                    "id": f"tool-invoke_document_generation-{len(tools_used_set)}",
+                                    "name": "invoke_document_generation",
+                                    "result": doc_output,
+                                    "status": "completed",
+                                }
+                                yield "tool_call", tool_payload
+                    except Exception as r_err:
+                        LOGGER.warning("subgraph_router_stream_visual_failed", error=str(r_err))
+
+            if pending_text_parts:
+                flushed = "".join(_flatten_text(p) for p in pending_text_parts)
+                yield "token", {"text": flushed}
+                assistant_text_parts.extend(pending_text_parts)
+                pending_text_parts = []
+
+            result["full_response"] = "".join(
+                _flatten_text(p) for p in assistant_text_parts
+            )
+            result["interrupt_payloads"] = interrupt_payloads
+            result["visuals"] = visuals_collected
+
+            LOGGER.info(
+                "graph_stream_completed",
+                full_response_len=len(result["full_response"]),
+                interrupt_count=len(interrupt_payloads),
+            )
+            copilot_span.set_attribute("copilot.tools_count", len(tools_used_set))
+            record_business_op("copilot_stream", "ok", time.perf_counter() - t0)
+
+        except GraphInterrupt as exc:
+            copilot_span.set_attribute("copilot.interrupted", True)
+            record_business_op("copilot_stream", "interrupted", time.perf_counter() - t0)
+            LOGGER.warning(
+                "graph_stream_interrupted",
+                exc_info=True,
+            )
+            interrupts = exc.args[0] if exc.args else []
+            for intr in interrupts:
+                interrupt_payloads.append(intr)
+            result["interrupt_payloads"] = interrupt_payloads
+            result["visuals"] = visuals_collected
+            result["full_response"] = "".join(
+                _flatten_text(p) for p in assistant_text_parts
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            err_type = classify_error(exc)
+            copilot_span.record_exception(exc)
+            copilot_span.set_status(Status(StatusCode.ERROR, err_type))
+            record_business_op("copilot_stream", "error", time.perf_counter() - t0)
+            record_app_error("copilot_stream", err_type)
+            LOGGER.error(
+                "graph_stream_error",
+                error=str(exc),
+                exc_info=True,
+            )
+            result["error"] = str(exc)
+            result["interrupt_payloads"] = []
+            result["full_response"] = "".join(
+                _flatten_text(p) for p in assistant_text_parts
+            )
+            yield "error", {"message": str(exc)}
 
 
 async def _stream_graph_events(

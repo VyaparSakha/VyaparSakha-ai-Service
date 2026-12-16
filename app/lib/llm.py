@@ -42,9 +42,12 @@ from functools import partial
 from typing import Any, Callable
 
 import structlog
+from opentelemetry.trace import Status, StatusCode
 
 from app.config.settings import get_settings
 from app.lib.gemini_keys import get_provider_keys
+from app.observability.metrics import record_app_error, record_llm_call
+from app.observability.telemetry import classify_error, get_tracer
 
 LOGGER = structlog.get_logger("vyaparsathi.ai.llm")
 
@@ -305,6 +308,31 @@ def _get_valid_indices(names: list[str]) -> list[int]:
     return list(range(len(names)))
 
 
+def _parse_provider_model(member_name: str) -> tuple[str, str]:
+    """Extract low-cardinality (provider, model) from a fallback member label."""
+    clean = member_name.split(" (", 1)[0].split("[", 1)[0].strip()
+    if "/" in clean:
+        provider, model = clean.split("/", 1)
+        return provider.strip(), model.strip()
+    return clean or "unknown", "unknown"
+
+
+def _extract_token_usage(response: Any) -> tuple[int, int]:
+    """Safely extract (input_tokens, output_tokens) from LangChain AIMessage metadata."""
+    usage = getattr(response, "usage_metadata", None)
+    if isinstance(usage, dict):
+        return int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
+    resp_meta = getattr(response, "response_metadata", None)
+    if isinstance(resp_meta, dict):
+        tok = resp_meta.get("token_usage") or resp_meta.get("usage_metadata") or {}
+        if isinstance(tok, dict):
+            return (
+                int(tok.get("prompt_tokens") or tok.get("input_tokens") or tok.get("prompt_token_count") or 0),
+                int(tok.get("completion_tokens") or tok.get("output_tokens") or tok.get("candidates_token_count") or 0),
+            )
+    return 0, 0
+
+
 class _FallbackLLM:
     """
     A Runnable wrapper that tries each provider in order until one succeeds.
@@ -337,21 +365,41 @@ class _FallbackLLM:
     def invoke(self, input, config=None, **kwargs):
         valid_indices = _get_valid_indices(self._names)
 
+        tracer = get_tracer("vyaparsathi.ai.llm")
         last_error = None
-        for idx in valid_indices:
+        for attempt, idx in enumerate(valid_indices):
             name = self._names[idx]
-            try:
-                member = self._get_member(idx)
-                LOGGER.debug("llm_fallback_try", provider=name)
-                return member.invoke(input, config=config, **kwargs)
-            except Exception as exc:
-                last_error = exc
-                _record_provider_error(name, exc)
-                LOGGER.warning(
-                    "llm_fallback_member_failed",
-                    provider=name,
-                    error=str(exc)[:200],
-                )
+            provider, model = _parse_provider_model(name)
+            t0 = time.perf_counter()
+            with tracer.start_as_current_span("llm.generate") as span:
+                span.set_attribute("llm.provider", provider)
+                span.set_attribute("llm.model", model)
+                span.set_attribute("llm.attempt", attempt)
+                try:
+                    member = self._get_member(idx)
+                    LOGGER.debug("llm_fallback_try", provider=name)
+                    resp = member.invoke(input, config=config, **kwargs)
+                    in_tok, out_tok = _extract_token_usage(resp)
+                    if in_tok:
+                        span.set_attribute("llm.usage.input_tokens", in_tok)
+                    if out_tok:
+                        span.set_attribute("llm.usage.output_tokens", out_tok)
+                    record_llm_call(provider, model, "ok", time.perf_counter() - t0, in_tok, out_tok)
+                    return resp
+                except Exception as exc:
+                    last_error = exc
+                    err_type = classify_error(exc)
+                    span.set_attribute("error.type", err_type)
+                    span.record_exception(exc)
+                    span.set_status(Status(StatusCode.ERROR, err_type))
+                    record_llm_call(provider, model, "error", time.perf_counter() - t0)
+                    record_app_error(f"llm_{provider}", err_type)
+                    _record_provider_error(name, exc)
+                    LOGGER.warning(
+                        "llm_fallback_member_failed",
+                        provider=name,
+                        error=str(exc)[:200],
+                    )
 
         if last_error is not None:
             raise last_error
@@ -360,28 +408,51 @@ class _FallbackLLM:
     async def ainvoke(self, input, config=None, **kwargs):
         valid_indices = _get_valid_indices(self._names)
 
+        tracer = get_tracer("vyaparsathi.ai.llm")
         last_error = None
-        for idx in valid_indices:
+        for attempt, idx in enumerate(valid_indices):
             name = self._names[idx]
-            try:
-                member = self._get_member(idx)
-                LOGGER.debug("llm_fallback_try", provider=name)
-                return await member.ainvoke(input, config=config, **kwargs)
-            except Exception as exc:
-                last_error = exc
-                _record_provider_error(name, exc)
-                if "event loop" in str(exc).lower() or "closed" in str(exc).lower():
-                    try:
-                        fresh_member = self._builders[idx]()
-                        self._members[idx] = fresh_member
-                        return await fresh_member.ainvoke(input, config=config, **kwargs)
-                    except Exception as exc2:
-                        last_error = exc2
-                LOGGER.warning(
-                    "llm_fallback_member_failed",
-                    provider=name,
-                    error=str(exc)[:200],
-                )
+            provider, model = _parse_provider_model(name)
+            t0 = time.perf_counter()
+            with tracer.start_as_current_span("llm.generate") as span:
+                span.set_attribute("llm.provider", provider)
+                span.set_attribute("llm.model", model)
+                span.set_attribute("llm.attempt", attempt)
+                try:
+                    member = self._get_member(idx)
+                    LOGGER.debug("llm_fallback_try", provider=name)
+                    resp = await member.ainvoke(input, config=config, **kwargs)
+                    in_tok, out_tok = _extract_token_usage(resp)
+                    if in_tok:
+                        span.set_attribute("llm.usage.input_tokens", in_tok)
+                    if out_tok:
+                        span.set_attribute("llm.usage.output_tokens", out_tok)
+                    record_llm_call(provider, model, "ok", time.perf_counter() - t0, in_tok, out_tok)
+                    return resp
+                except Exception as exc:
+                    last_error = exc
+                    _record_provider_error(name, exc)
+                    if "event loop" in str(exc).lower() or "closed" in str(exc).lower():
+                        try:
+                            fresh_member = self._builders[idx]()
+                            self._members[idx] = fresh_member
+                            resp = await fresh_member.ainvoke(input, config=config, **kwargs)
+                            in_tok, out_tok = _extract_token_usage(resp)
+                            record_llm_call(provider, model, "ok", time.perf_counter() - t0, in_tok, out_tok)
+                            return resp
+                        except Exception as exc2:
+                            last_error = exc2
+                    err_type = classify_error(last_error)
+                    span.set_attribute("error.type", err_type)
+                    span.record_exception(last_error)
+                    span.set_status(Status(StatusCode.ERROR, err_type))
+                    record_llm_call(provider, model, "error", time.perf_counter() - t0)
+                    record_app_error(f"llm_{provider}", err_type)
+                    LOGGER.warning(
+                        "llm_fallback_member_failed",
+                        provider=name,
+                        error=str(exc)[:200],
+                    )
 
         if last_error is not None:
             raise last_error

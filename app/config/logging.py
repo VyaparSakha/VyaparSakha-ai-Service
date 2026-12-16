@@ -3,6 +3,20 @@ import sys
 from typing import Any
 
 import structlog
+from opentelemetry import trace
+
+
+def _add_otel_trace_context(
+    _logger: Any, _method_name: str, event_dict: dict[str, Any]
+) -> dict[str, Any]:
+    """Attach active OpenTelemetry trace_id and span_id for log-trace correlation."""
+    span = trace.get_current_span()
+    if span is not None:
+        ctx = span.get_span_context()
+        if ctx is not None and ctx.is_valid:
+            event_dict.setdefault("trace_id", format(ctx.trace_id, "032x"))
+            event_dict.setdefault("span_id", format(ctx.span_id, "016x"))
+    return event_dict
 
 
 def configure_logging() -> None:
@@ -10,6 +24,7 @@ def configure_logging() -> None:
 
     shared_processors: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,
+        _add_otel_trace_context,
         structlog.stdlib.add_logger_name,
         structlog.stdlib.add_log_level,
         timestamper,

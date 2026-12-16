@@ -19,6 +19,10 @@ spec:
     metadata:
       labels:
         app: vyaparsathi-ai-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "10000"
+        prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: vyaparsathi-ai-service
@@ -28,6 +32,27 @@ spec:
             - name: http
               containerPort: 10000
               protocol: TCP
+          env:
+            - name: OTEL_ENABLED
+              value: "true"
+            - name: OTEL_SERVICE_NAME
+              value: "vyaparsathi-ai-service"
+            - name: OTEL_TRACES_EXPORTER
+              value: "otlp"
+            - name: OTEL_METRICS_EXPORTER
+              value: "none"
+            - name: OTEL_LOGS_EXPORTER
+              value: "none"
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: "http/protobuf"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector.monitoring.svc.cluster.local:4318"
+            - name: OTEL_TRACES_SAMPLER
+              value: "parentbased_traceidratio"
+            - name: OTEL_TRACES_SAMPLER_ARG
+              value: "0.2"
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "deployment.environment=production"
           envFrom:
             - secretRef:
                 name: vyaparsathi-ai-service-env

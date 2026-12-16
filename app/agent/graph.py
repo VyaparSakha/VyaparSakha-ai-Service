@@ -52,7 +52,16 @@ Max loops: 3 (hard ceiling to respect LLM rate limits).
 
 from __future__ import annotations
 
+from functools import wraps
+import inspect
+import time
+
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import StateGraph, END
+from opentelemetry.trace import Status, StatusCode
+
+from app.observability.metrics import record_app_error, record_langgraph_node
+from app.observability.telemetry import classify_error, get_tracer
 
 from app.agent.state import VyaparAgentState
 from app.agent.nodes.think_node import think_node
@@ -184,6 +193,64 @@ def _route_after_think(state: VyaparAgentState) -> str:
 # Graph factory
 # ---------------------------------------------------------------------------
 
+def _instrument_node(node_name: str, fn):
+    """Wrap a LangGraph node with an OpenTelemetry span and Prometheus duration metric."""
+    tracer = get_tracer("vyaparsathi.ai.langgraph")
+
+    if inspect.iscoroutinefunction(fn):
+        @wraps(fn)
+        async def _async_wrapper(state: VyaparAgentState, *args, **kwargs):
+            t0 = time.perf_counter()
+            with tracer.start_as_current_span(f"langgraph.node.{node_name}") as span:
+                span.set_attribute("workflow.name", "vyapar_copilot")
+                span.set_attribute("langgraph.node", node_name)
+                span.set_attribute("operation.type", "langgraph_node")
+                try:
+                    result = await fn(state, *args, **kwargs)
+                    record_langgraph_node(node_name, "ok", time.perf_counter() - t0)
+                    return result
+                except GraphInterrupt:
+                    span.set_attribute("langgraph.interrupted", True)
+                    record_langgraph_node(node_name, "interrupted", time.perf_counter() - t0)
+                    raise
+                except Exception as exc:
+                    err_type = classify_error(exc)
+                    span.set_attribute("error.type", err_type)
+                    span.record_exception(exc)
+                    span.set_status(Status(StatusCode.ERROR, err_type))
+                    record_langgraph_node(node_name, "error", time.perf_counter() - t0, error_type=err_type)
+                    record_app_error("langgraph", err_type)
+                    raise
+
+        return _async_wrapper
+
+    @wraps(fn)
+    def _sync_wrapper(state: VyaparAgentState, *args, **kwargs):
+        t0 = time.perf_counter()
+        with tracer.start_as_current_span(f"langgraph.node.{node_name}") as span:
+            span.set_attribute("workflow.name", "vyapar_copilot")
+            span.set_attribute("langgraph.node", node_name)
+            span.set_attribute("operation.type", "langgraph_node")
+            try:
+                result = fn(state, *args, **kwargs)
+                record_langgraph_node(node_name, "ok", time.perf_counter() - t0)
+                return result
+            except GraphInterrupt:
+                span.set_attribute("langgraph.interrupted", True)
+                record_langgraph_node(node_name, "interrupted", time.perf_counter() - t0)
+                raise
+            except Exception as exc:
+                err_type = classify_error(exc)
+                span.set_attribute("error.type", err_type)
+                span.record_exception(exc)
+                span.set_status(Status(StatusCode.ERROR, err_type))
+                record_langgraph_node(node_name, "error", time.perf_counter() - t0, error_type=err_type)
+                record_app_error("langgraph", err_type)
+                raise
+
+    return _sync_wrapper
+
+
 def build_graph(checkpointer=None):
     """
     Assemble and compile the Vyapar Copilot LangGraph.
@@ -204,16 +271,16 @@ def build_graph(checkpointer=None):
 
     # workflow.add_node("context", context_node)
     # workflow.add_node("grader", grader_node)
-    workflow.add_node("intent", intent_node)
-    workflow.add_node("planner", planner_node)
-    workflow.add_node("interrupt", interrupt_node)
-    workflow.add_node("think", think_node)
-    workflow.add_node("memory_query", memory_query_node)
-    workflow.add_node("tool", tool_node)
-    workflow.add_node("subgraph_router", subgraph_router)
-    workflow.add_node("observe", observe_node)
-    workflow.add_node("critic", critic_node)
-    workflow.add_node("reflection", reflection_node)
+    workflow.add_node("intent", _instrument_node("intent", intent_node))
+    workflow.add_node("planner", _instrument_node("planner", planner_node))
+    workflow.add_node("interrupt", _instrument_node("interrupt", interrupt_node))
+    workflow.add_node("think", _instrument_node("think", think_node))
+    workflow.add_node("memory_query", _instrument_node("memory_query", memory_query_node))
+    workflow.add_node("tool", _instrument_node("tool", tool_node))
+    workflow.add_node("subgraph_router", _instrument_node("subgraph_router", subgraph_router))
+    workflow.add_node("observe", _instrument_node("observe", observe_node))
+    workflow.add_node("critic", _instrument_node("critic", critic_node))
+    workflow.add_node("reflection", _instrument_node("reflection", reflection_node))
 
     # --------------------------------------------------------------
     # Entry point — intent router runs first
