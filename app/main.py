@@ -185,11 +185,12 @@ async def lifespan(application: FastAPI):
             get_small_llm()
             get_safeguard_llm()
 
-            # Warm up / download the FastEmbed model in this worker thread
-            from app.agent.tools.semantic_index import SemanticToolIndex
-            SemanticToolIndex.get_instance().warmup_model()
+            # Load FastEmbed model lazily on first Copilot search by default to save ~250-400 MB idle RAM.
+            if os.getenv("WARMUP_EMBEDDING_MODEL", "false").strip().lower() in {"true", "1", "yes"}:
+                from app.agent.tools.semantic_index import SemanticToolIndex
+                SemanticToolIndex.get_instance().warmup_model()
 
-            logger.info("llm_chains_and_models_prewarmed")
+            logger.info("llm_chains_prewarmed")
         except Exception as exc:
             logger.warning("background_warmup_failed", error=str(exc))
 
