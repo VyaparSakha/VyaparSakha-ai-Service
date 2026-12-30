@@ -36,6 +36,8 @@ def test_metrics_endpoint_and_route_template_labels():
 
     resp = client.get("/health")
     assert resp.status_code == 200
+    assert client.head("/").status_code == 200
+    assert client.head("/health").status_code == 200
 
     metrics_resp = client.get("/metrics")
     assert metrics_resp.status_code == 200
